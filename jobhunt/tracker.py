@@ -11,7 +11,7 @@ from .models import Job
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
-from add_application import FIELDNAMES, TRACKER_PATH, add_row  # noqa: E402
+from add_application import FIELDNAMES, TRACKER_PATH, add_row, cv_file  # noqa: E402
 
 CV_PROFILE = {"data": "data", "software": "software", "ml": "ai / ml", "robotics": "robotics"}
 
@@ -52,20 +52,49 @@ def add_job(job: Job, next_action: str) -> bool:
     return True
 
 
-def add_watch(name: str, url: str, opens: str, cv_profile: str, note: str) -> bool:
+def add_watch(name: str, url: str, opens: str, cv_profile: str, note: str,
+              status: str = "WATCH", work_type: str = "") -> bool:
     if url.strip().rstrip("/").lower() in existing_urls():
         return False
     add_row(
         company=name.split(":")[0],
         role=name,
         location="See programme page",
-        status="WATCH",
+        status=status,
         score="?/10",
         cv_profile=cv_profile,
+        work_type=work_type,
         deadline=f"Expected to open {opens}",
         job_url=url,
         next_action=f"Watchlist: emailed when the page shows applications open (expected {opens})",
         cover_note=note,
         date_str=date.today().isoformat(),
     )
+    return True
+
+
+def flip_to_apply(name: str, url: str, next_action: str) -> bool:
+    """Set the programme's tracker row to APPLY, keeping Work_Type and CV_File filled in.
+
+    Returns True when a row changed. A row that is already APPLY is left alone."""
+    if not TRACKER_PATH.exists():
+        return False
+    with open(TRACKER_PATH, newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    target = url.strip().rstrip("/").lower()
+    row = next((r for r in rows if (r.get("Job_URL") or "").strip().rstrip("/").lower() == target), None)
+    if row is None:
+        add_row(company=name.split(":")[0], role=name, location="See programme page", status="APPLY",
+                score="?/10", job_url=url, next_action=next_action, work_type="home",
+                deadline="Open now", date_str=date.today().isoformat())
+        return True
+    if row.get("Status") == "APPLY":
+        return False
+    row.update(Status="APPLY", Next_Action=next_action, Deadline="Open now")
+    row["Work_Type"] = row.get("Work_Type") or "home"
+    row["CV_File"] = row.get("CV_File") or cv_file(row.get("CV_Profile") or "software")
+    with open(TRACKER_PATH, "w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDNAMES)
+        w.writeheader()
+        w.writerows(rows)
     return True
