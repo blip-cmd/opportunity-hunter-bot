@@ -52,6 +52,8 @@ Otherwise "unclear". A listing that only names a city is "unclear", not "no"."""
 
 def page_text(job: Job) -> tuple[str, str]:
     """The posting page as plain text, or the listing text if the page cannot be read."""
+    if job.source in {"mercor", "micro1"}:  # the platform feed is already the full posting
+        return (job.description or "")[:PAGE_LIMIT], "platform listing"
     raw = http.get(job.url, timeout=20, retries=1, as_json=False) if job.url else None
     text = clean_text(_NOISE.sub(" ", raw or ""), PAGE_LIMIT)
     if len(text) >= MIN_PAGE_TEXT and len(text) >= len(job.description or "") // 2:

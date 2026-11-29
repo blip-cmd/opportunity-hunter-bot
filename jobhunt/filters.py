@@ -31,8 +31,27 @@ class Filters:
         self.skills = _rx(s["skills"])
         self.sponsor_pos = _rx(s["sponsorship_positive"])
         self.sponsor_neg = _rx(s["sponsorship_negative"])
+        # Size and prestige: small and unknown companies are first-class targets, not filler.
+        self.small_rx = _rx(s.get("small_org_signals", []))
+        self.small_sources = set(s.get("small_org_sources", []))
+        self.small_bonus = float(s.get("small_org_bonus", 0))
+        self.thin_chars = int(s.get("thin_listing_chars", 0))
+        self.thin_credit = float(s.get("thin_listing_skill_credit", 0))
         self.yoe_re = re.compile(r"(\d{1,2})\s*\+?\s*(?:-\s*\d+\s*)?years?(?:\s+of)?(?:\s+\w+){0,4}\s+experience", re.I)
         self.max_age = cfg["run"]["max_age_days"]
+        b = cfg.get("block") or {}
+        self.block_company = _rx(b.get("companies", []))
+        self.block_text = _rx(b.get("text", []))
+        self.loc_archive = _rx(l.get("archive", []))
+        self.archive_exempt = _rx(l.get("archive_exempt", []))
+        g = cfg.get("gigs") or {}
+        self.gig_include = _rx(g.get("title_include", []))
+        self.gig_exclude = _rx(g.get("title_exclude", []))
+        self.gig_loc_block = _rx(g.get("location_block", []))
+        self.gig_signal = _rx(g.get("title_signals", []))
+        self.gig_company = _rx(g.get("companies", []))
+        self.gig_text_block = _rx(g.get("text_block", []))
+        self.gig_max_age = g.get("max_age_days", self.max_age)
         o = cfg["opportunity_feeds"]
         self.opp_include = _rx(o["title_include"])
         self.opp_exclude = _rx(o["title_exclude"])
@@ -61,6 +80,30 @@ class Filters:
     def keep_feed(self, title: str, body: str) -> bool:
         return bool(self.opp_include.search(title)) and not self.opp_exclude.search(title)
 
+    def keep_gig(self, title: str, loc: str) -> bool:
+        return (bool(self.gig_include.search(title)) and not self.gig_exclude.search(title)
+                and not self.gig_loc_block.search(f"{title} {loc}"))
+
+    def is_gig(self, job: Job) -> bool:
+        return job.kind == "contract" or bool(self.gig_signal.search(job.title) or self.gig_company.search(job.company))
+
+    def blocked(self, job: Job) -> bool:
+        """Platforms known to refuse the candidate's location, whatever the posting says."""
+        return bool(self.block_company.search(job.company)
+                    or self.block_text.search(f"{job.title} {job.url} {job.description or ''}"))
+
+    def small_org(self, job: Job) -> bool:
+        """Startup or small company: a startup board, or the posting says so (seed stage, YC batch, small team)."""
+        return job.source in self.small_sources or bool(
+            self.small_rx.search(f"{job.company} {job.title} {(job.description or '')[:4000]}"))
+
+    def archive_only(self, job: Job) -> bool:
+        """On-site roles in the home country: recorded, never emailed (except wanted employers)."""
+        loc = job.location or ""
+        if self.archive_exempt.search(job.company or ""):
+            return False  # gold and oil employers: their Ghana roles are wanted
+        return bool(self.loc_archive.search(loc)) and not job.remote and not self.loc_remote.search(loc)
+
     # ---- stage 2: full-record checks and a heuristic score
     def min_years(self, text: str) -> int | None:
         years = [int(m.group(1)) for m in self.yoe_re.finditer(text or "")]
@@ -78,7 +121,15 @@ class Filters:
             if rx.search(title):
                 score += w
                 break
-        score += min(3.0, 0.3 * len({m.group(0).lower() for m in self.skills.finditer(desc)}))
+        skill_pts = min(3.0, 0.3 * len({m.group(0).lower() for m in self.skills.finditer(desc)}))
+        if len(desc) < self.thin_chars:
+            # A short startup ad or feed teaser is missing evidence, not evidence of a poor fit.
+            skill_pts = max(skill_pts, self.thin_credit)
+        score += skill_pts
+        if self.small_org(job):
+            score += self.small_bonus  # less contested than famous names, so worth a look
+        if job.kind == "contract":
+            score += 2
         if self.loc_strong.search(loc):
             score += 2
         if self.loc_priority.search(loc):
@@ -99,10 +150,17 @@ class Filters:
 
     def too_old(self, job: Job) -> bool:
         age = job.age_days()
-        return age is not None and age > self.max_age
+        return age is not None and age > (self.gig_max_age if job.kind == "contract" else self.max_age)
 
     def hard_reject(self, job: Job) -> str | None:
         """Reasons to drop a job outright, before spending LLM quota."""
+        if self.blocked(job):
+            return "blocked platform"
+        if job.kind == "contract":
+            if self.gig_exclude.search(job.title) or self.gig_loc_block.search(f"{job.title} {job.location}"):
+                return "gig outside scope"
+            if self.gig_text_block.search(job.description or ""):
+                return "gig limited to another country"
         if self.too_old(job):
             return "stale"
         yrs = self.min_years(job.description)

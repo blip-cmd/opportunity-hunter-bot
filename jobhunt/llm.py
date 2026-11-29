@@ -74,7 +74,9 @@ Evaluate this posting for the candidate. Return JSON with exactly these keys:
  "score": integer 0-10 (10 = near-certain strong fit he can realistically get; 7 = good shot; 5 = long shot; <=3 = not worth time),
  "status": "APPLY" (open now and realistic) | "STRETCH" (open now, long shot but worth it) | "WATCH" (programme not open yet / talent pool / future intake) | "SKIP",
  "gates": {{"location": "pass|flag|fail", "timeline": "pass|flag|fail", "level": "pass|flag|fail", "direction": "pass|flag|fail"}},
+ "work_type": "contract" (freelance, part-time or per-task work, AI training gigs) | "remote" (remote job open to his country) | "sponsored" (visa sponsorship or relocation stated) | "onsite" (office or hybrid abroad, sponsorship not stated) | "home" (on-site in his own country) | "unclear",
  "cv_profile": "data" | "software" | "ml" | "robotics",
+ "org_size": "startup" (early stage or under about 50 people) | "small" (about 50 to 250) | "mid" | "large" (famous or over a few thousand people) | "unknown",
  "role_summary": "one short sentence on what the job actually is",
  "why_fit": "one sentence citing his concrete matching evidence",
  "prerequisites_blockers": "work authorization, NSS, degree or other hard requirements; 'None' if none",
@@ -83,7 +85,9 @@ Evaluate this posting for the candidate. Return JSON with exactly these keys:
  "deadline": "deadline or opening date if stated, else 'Rolling'"
 }}
 Rules: location gate FAILS if the role requires existing work authorization he lacks (e.g. US-only, EU citizens only) and offers no sponsorship or worldwide remote.
+A paid contract or AI-training gig is as valuable as a job: judge it on fit, pay and whether he meets the stated requirements, not on career ladder.
 Level gate FAILS if it needs 3+ years of professional experience. Senior/staff/lead roles are SKIP.
+Company size and fame never move the score: no points for a famous name, none taken off because a company is small, young or unfamiliar. Famous names are the most contested openings, so a startup or small firm where he fits is at least as realistic a shot. A short or plain posting is missing detail, not a bad sign. Only concrete red flags count against a small company (no verifiable website or product, unpaid work presented as a job, fees charged to applicants); name them in prerequisites_blockers.
 If it is a fellowship, scholarship or programme rather than a job, judge it the same way."""
 
 
@@ -194,6 +198,9 @@ class Scorer:
         d["status"] = str(d.get("status", "SKIP")).upper()
         if d["status"] not in {"APPLY", "STRETCH", "WATCH", "SKIP"}:
             d["status"] = "SKIP"
+        d["org_size"] = str(d.get("org_size") or "unknown").lower()
+        if d["org_size"] not in {"startup", "small", "mid", "large", "unknown"}:
+            d["org_size"] = "unknown"
         return d
 
     def score(self, job: Job) -> dict | None:

@@ -32,6 +32,7 @@ class Job:
     posted: Optional[datetime] = None
     remote: Optional[bool] = None
     deadline: str = ""
+    kind: str = ""  # "contract" for side gigs, otherwise a normal job
     # Filled in later by the pipeline
     pre_score: float = 0.0
     llm: dict = field(default_factory=dict)

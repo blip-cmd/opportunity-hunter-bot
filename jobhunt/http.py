@@ -15,6 +15,16 @@ _session = requests.Session()
 _session.headers.update({"User-Agent": UA, "Accept": "application/json, text/html, */*"})
 
 
+def post(url: str, body: dict, timeout: int = 30):
+    """One JSON POST, no retries. Returns parsed JSON or None on failure."""
+    try:
+        r = _session.post(url, json=body, timeout=timeout)
+        return r.json() if r.status_code < 400 else None
+    except Exception as e:
+        log.debug("POST %s failed: %s", url, e)
+        return None
+
+
 def get(url: str, params: dict | None = None, timeout: int = 30, retries: int = 2, as_json: bool = True):
     """GET with small retry/backoff. Returns parsed JSON (or text) or None on failure."""
     for attempt in range(retries + 1):
