@@ -179,13 +179,16 @@ def main() -> None:
     watch_found = [j for j in scored if j.llm.get("status") == "WATCH" and j.llm["score"] >= run["tracker_min_score"]]
 
     # 5. Watchlist programmes
-    alerts = watchlist.check(cfg["watchlist"], store.data["watch"])
+    alerts = watchlist.check(cfg["watchlist"], store.data["watch"], raw)
+    programmes = [a for a in alerts if a.get("silent")]  # results from the silent Ghana programmes
+    alerts = [a for a in alerts if not a.get("silent")]
+    log.info("Silent programmes checked: %d | results: %d", sum(1 for w in cfg["watchlist"] if w.get("silent")), len(programmes))
 
     stats = {
         "fetched": len(raw), "new": len(fresh), "AI-reviewed": len(scored),
         "LLM": ",".join(sorted({(j.llm or {}).get("model", "?") for j in scored})) or "none",
     }
-    subject, html_body, md = emailer.build(picks, runners, alerts, stats, excluded)
+    subject, html_body, md = emailer.build(picks, runners, alerts, stats, excluded, programmes)
     print("\n" + md)
     if a.dry_run:
         log.info("Dry run: nothing written or sent.")
@@ -194,11 +197,14 @@ def main() -> None:
     # 6. Tracker, digest file, email, state
     today = date.today().isoformat()
     sent = False
-    if picks or alerts or excluded:
+    if picks or alerts or excluded or programmes:
         try:
             sent = emailer.send(subject, html_body, md, os.environ.get("ALERT_TO") or cfg["email"]["to"])
         except Exception as e:
             log.error("Email failed: %s", e)
+        if programmes and not sent:
+            for a in programmes:  # a result must not be lost: report it again next run
+                watchlist.rearm(store.data["watch"], a)
     for i, j in enumerate(picks, 1):
         tracker.add_job(j, f"TOP PICK #{i} ({'emailed' if sent else 'found'} {today}): tailor CV and apply")
         # Only an actually-sent email retires a pick; otherwise it stays in the backlog.
@@ -207,7 +213,12 @@ def main() -> None:
         if tracker.add_job(j, "Auto-found: review and apply" if j not in watch_found else "Talent pool / future intake: register"):
             store.mark(j.key, tracked=True)
     for w in cfg["watchlist"]:
-        tracker.add_watch(w["name"], w["url"], w.get("expected_open", "TBD"), w.get("cv_profile", "software"), w.get("note", ""))
+        silent = w.get("silent")
+        tracker.add_watch(w["name"], w["url"], w.get("expected_open", "TBD"), w.get("cv_profile", "software"), w.get("note", ""),
+                          "ARCHIVED" if silent else "WATCH", "home" if silent else "")
+    for a in programmes:
+        what = "applications open" if a["kind"] == "open" else f"posting {a['link']}"
+        tracker.flip_to_apply(a["name"], a["url"], f"Result {today}: {what}. Apply with the CV in CV_File")
 
     digest_dir = HERE / "digests"
     digest_dir.mkdir(exist_ok=True)

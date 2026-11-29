@@ -28,6 +28,13 @@ def set_home(name: str) -> None:
     HOME = name
 
 
+def programme_cv(profile: str) -> str:
+    """CV for a programme's cv_profile, using the same precedence as the tracker's CV_File column."""
+    p = (profile or "").lower()
+    key = next((k for k in ("ml", "robotics", "iot", "data", "software") if k in p), "")
+    return CV_FILES.get("robotics" if key == "iot" else key, "General 2-page CV")
+
+
 def set_cv_files(mapping: dict | None) -> None:
     if mapping:
         CV_FILES.update(mapping)
@@ -60,12 +67,23 @@ def _card(rank: int, j: Job) -> str:
 
 
 def build(picks: list[Job], runners_up: list[Job], alerts: list[dict], stats: dict,
-          excluded: list[Job] | None = None) -> tuple[str, str, str]:
-    excluded = excluded or []
+          excluded: list[Job] | None = None, programmes: list[dict] | None = None) -> tuple[str, str, str]:
+    excluded, programmes = excluded or [], programmes or []
     today = date.today().isoformat()
     subject = f"Job picks {today}: " + (
         ", ".join(f"{j.company}" for j in picks[:3]) if picks else "no strong matches this round"
     )
+    if programmes:
+        subject = ("Ghana programme now open: "
+                   + ", ".join(dict.fromkeys(a["name"].split(":")[0] for a in programmes)) + ". " + subject)
+    prog_html = ""
+    if programmes:
+        rows = "".join(
+            f'<li><b>{E(a["name"])}</b> &middot; <a href="{E(a["link"])}">{E(a["link"])}</a><br>'
+            f'&ldquo;{E(a["quote"])}&rdquo;<br><b>CV to send:</b> {E(programme_cv(a.get("cv_profile", "")))}</li>'
+            for a in programmes
+        )
+        prog_html = f"<h3>Ghana programmes: now open</h3><ul>{rows}</ul>"
     cards = "".join(_card(i + 1, j) for i, j in enumerate(picks)) or "<p>No new roles cleared the bar this round.</p>"
     alert_html = ""
     if alerts:
@@ -93,11 +111,15 @@ def build(picks: list[Job], runners_up: list[Job], alerts: list[dict], stats: di
     body = f"""<div style="font-family:Segoe UI,Arial,sans-serif;max-width:680px;color:#111">
 <h2 style="margin-bottom:4px">Your top picks for {today}</h2>
 <p style="color:#555;margin-top:0">Ranked by fit. Apply to these first. All are in APPLICATIONS_TRACKER.csv.</p>
-{cards}{alert_html}{ru_html}{ex_html}
+{prog_html}{cards}{alert_html}{ru_html}{ex_html}
 <p style="color:#888;font-size:12px;margin-top:24px">{stat_line}<br>Sources include Greenhouse, Lever, Ashby, Workable, SmartRecruiters, Amazon, Remotive, RemoteOK, Himalayas, Jobicy, Arbeitnow, Working Nomads, We Work Remotely, Hacker News, opportunity feeds and JobSpy.</p>
 </div>"""
 
     md = [f"# Job picks {today}", ""]
+    if programmes:
+        md += ["## Ghana programmes: now open", *[
+            f"- {a['name']}: {a['link']}\n  \"{a['quote']}\"\n  CV to send: {programme_cv(a.get('cv_profile', ''))}"
+            for a in programmes], ""]
     for i, j in enumerate(picks, 1):
         l = j.llm or {}
         md += [
