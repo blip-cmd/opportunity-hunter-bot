@@ -43,6 +43,7 @@ def add_job(job: Job, next_action: str) -> bool:
             f' | Eligible from home: {verify.summary(job)}' if l.get("eligibility") else ""),
         gaps=l.get("gaps", ""),
         cv_profile=CV_PROFILE.get(l.get("cv_profile", ""), l.get("cv_profile", "software")),
+        work_type="contract" if job.kind == "contract" else l.get("work_type", ""),
         deadline=l.get("deadline") or job.deadline or "Rolling",
         job_url=job.url,
         next_action=next_action,
@@ -67,6 +68,27 @@ def add_watch(name: str, url: str, opens: str, cv_profile: str, note: str,
         deadline=f"Expected to open {opens}",
         job_url=url,
         next_action=f"Watchlist: emailed when the page shows applications open (expected {opens})",
+        cover_note=note,
+        date_str=date.today().isoformat(),
+    )
+    return True
+
+
+def add_platform(name: str, url: str, how: str, note: str) -> bool:
+    """One tracker row per gig platform (Mercor, micro1): sign up once, matches arrive by email."""
+    if not url or url.strip().rstrip("/").lower() in existing_urls():
+        return False
+    add_row(
+        company=name,
+        role=f"{name}: talent platform (assessments, matches emailed)",
+        location="Remote (contract)",
+        status="PLATFORM",
+        score="?/10",
+        cv_profile="ai / ml / software",
+        work_type="contract",
+        deadline="Rolling",
+        job_url=url,
+        next_action=how or "Sign up and take the assessments, then set signed_up: true in search/config.yaml",
         cover_note=note,
         date_str=date.today().isoformat(),
     )

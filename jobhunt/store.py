@@ -44,7 +44,8 @@ class Store:
             if datetime.fromisoformat(e["first_seen"]) < cutoff:
                 continue
             j = Job.from_dict(e)
-            if j.age_days() is not None and j.age_days() > max_age_days + 7:
+            # Gig listings stay open for months, so only first_seen limits them.
+            if j.kind != "contract" and j.age_days() is not None and j.age_days() > max_age_days + 7:
                 continue
             out.append(j)
         return out
