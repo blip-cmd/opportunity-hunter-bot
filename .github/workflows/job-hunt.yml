@@ -4,7 +4,7 @@ name: Job Hunt
 # secrets, never print hunt output. Full logs are written to the PRIVATE repo.
 on:
   schedule:
-    - cron: "0 6 */2 * *"   # every 2 days, 06:00 UTC
+    - cron: "0 0 * * *"     # daily at 00:00 UTC (midnight in Ghana) during the new grad season
   workflow_dispatch:
     inputs:
       dry_run:
@@ -73,6 +73,21 @@ jobs:
           grep -oE '^Done\. .*' "$log" | sed -E 's/[^0-9|:+ a-zA-Z.-]//g' || true
           exit $code
 
+      - name: Build the wide ranked queue (output stays private)
+        if: ${{ always() }}
+        working-directory: private/search
+        env:
+          DRY: ${{ inputs.dry_run }}
+        run: |
+          log="logs/queue-$(date -u +%F).log"
+          flag=""; [ "$DRY" = "true" ] && flag="--dry-run"
+          set +e
+          python -m jobhunt.queue $flag > "$log" 2>&1
+          code=$?
+          set -e
+          echo "queue exit=$code; full log saved privately"
+          exit $code
+
       - name: Save results to the private repo
         if: ${{ always() && inputs.dry_run != true }}
         working-directory: private
@@ -80,6 +95,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add APPLICATIONS_TRACKER.csv SCHOLARSHIPS_TRACKER.csv search/state search/digests search/scholarhunt/state search/logs 2>/dev/null || true
+          git add QUEUE.csv 2>/dev/null || true
           if git diff --cached --quiet; then
             echo "Nothing new to save."
           else

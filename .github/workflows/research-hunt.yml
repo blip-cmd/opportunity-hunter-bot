@@ -4,7 +4,7 @@ name: Research Hunt
 # secrets, never print hunt output. Full logs are written to the PRIVATE repo.
 on:
   schedule:
-    - cron: "0 7 * * 3"   # Wednesdays, 07:00 UTC
+    - cron: "0 0 * * 3"   # Wednesdays, 00:00 UTC (midnight in Ghana)
   workflow_dispatch:
     inputs:
       dry_run:
