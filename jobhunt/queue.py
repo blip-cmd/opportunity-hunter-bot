@@ -25,6 +25,7 @@ import argparse
 import collections
 import concurrent.futures as cf
 import csv
+import html as _html
 import json
 import logging
 import re
@@ -207,6 +208,33 @@ def job_id(url: str) -> str:
     return m.group(1) if m else ""
 
 
+def _md_cell(s: str) -> str:
+    s = re.sub(r"<details>.*?<summary>.*?</summary>(.*?)</details>", r"\1", s)
+    s = re.sub(r"</br>|<br/?>", "; ", s)
+    return _html.unescape(re.sub(r"<[^>]+>|\*\*", "", s)).strip()
+
+
+def markdown_list(text: str, now: float) -> list[dict]:
+    """Rows of a SpeedyApply-style README table (Company | Position | Location | Posting | Age),
+    shaped like Simplify listings so the same filters apply. Closed rows carry no link and are skipped."""
+    items = []
+    for line in (text or "").splitlines():
+        if not (line.startswith("| <a") or line.startswith("| **")):
+            continue
+        cells = [c.strip() for c in line.strip().strip("|").split(" | ")]
+        if len(cells) < 5:
+            continue
+        link = re.search(r'href="([^"]+)"', cells[3])
+        if not link:
+            continue
+        age = re.match(r"(\d+)d", cells[-1].strip())
+        items.append({"active": True, "company_name": _md_cell(cells[0]), "title": _md_cell(cells[1]),
+                      "locations": [p.strip() for p in _md_cell(cells[2]).split(";") if p.strip()],
+                      "url": link.group(1), "date_posted": now - 86400 * (int(age.group(1)) if age else 0),
+                      "sponsorship": ""})
+    return items
+
+
 def uk_sponsors(page: str) -> set[str]:
     """Normalised organisation names from the latest Home Office Worker register CSV."""
     html = get(page, as_json=False) or ""
@@ -315,10 +343,14 @@ def main() -> None:
     #    name boards to fetch, and their postings get text from those boards below.
     listed = []          # (src, item, loc)
     for src in (cfg.get("queue") or {}).get("lists") or []:
-        items = get(src["url"], timeout=60) or []
-        if not isinstance(items, list):
+        if src.get("format") == "markdown":
+            items = markdown_list(get(src["url"], as_json=False, timeout=60) or "", __import__("time").time())
+        else:
+            items = get(src["url"], timeout=60) or []
+        if not isinstance(items, list) or not items:
             log.info("List %s: unreadable", src.get("name"))
             continue
+        log.info("List %s: %d rows read", src.get("name"), len(items))
         cats = {c.lower() for c in src.get("categories") or []}
         max_age = float(src.get("max_age_days", 60)) * 86400
         now = __import__("time").time()
