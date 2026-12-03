@@ -307,7 +307,7 @@ def main() -> None:
     if reg_page:
         names = uk_sponsors(reg_page)
         uk = re.compile(r"united kingdom|\buk\b|england|scotland|wales|london|manchester|edinburgh|glasgow|"
-                        r"cambridge|oxford|bristol|belfast|leeds|birmingham|reading|newcastle", re.I)
+                        r"oxford, uk|bristol|belfast|leeds|newcastle upon|cambridge, (uk|england)", re.I)
         moved = 0
         for r in out:
             if r["Tier"] == "B" and uk.search(r["Location"]) and _norm(r["Company"]) in names:
