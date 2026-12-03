@@ -123,6 +123,32 @@ def _sr_text(url: str) -> str:
     return " ".join(clean_text((s or {}).get("text")) for s in secs.values())[:8000]
 
 
+_SUFFIX = re.compile(r"\b(t/a .*|ltd|limited|plc|llp|llc|inc|group|holdings|uk|u\.k\.|\(uk\)|europe|"
+                     r"services|technologies|technology|the)\b|[^a-z0-9 ]", re.I)
+
+
+def _norm(name: str) -> str:
+    return re.sub(r"\s+", " ", _SUFFIX.sub(" ", (name or "").lower())).strip()
+
+
+def uk_sponsors(page: str) -> set[str]:
+    """Normalised organisation names from the latest Home Office Worker register CSV."""
+    html = get(page, as_json=False) or ""
+    m = re.search(r"https://assets\.publishing\.service\.gov\.uk/[^\"']+\.csv", html)
+    if not m:
+        log.info("UK sponsor register: CSV link not found")
+        return set()
+    text = get(m.group(0), as_json=False, timeout=90) or ""
+    names = set()
+    for row in csv.reader(text.splitlines()[1:]):
+        if row and "Skilled Worker" in ",".join(row[3:]):
+            for part in re.split(r"\bt/a\b", row[0], flags=re.I):   # "Roofoods Ltd T/A Deliveroo"
+                n = _norm(part)
+                if n:
+                    names.add(n)
+    return names
+
+
 # ---------------------------------------------------------------- ranking
 def classify(q: dict, title: str, loc: str, text: str):
     """Returns (tier, why) with tier 'A' (welcoming) or 'B' (no stated policy), or None to drop."""
@@ -274,6 +300,20 @@ def main() -> None:
                         "Location": loc, "URL": url, "In_Tracker": "yes" if key in have else "",
                         "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
         log.info("List %s: %d active roles kept", src.get("name"), kept)
+
+    # UK roles at employers on the Home Office register of licensed sponsors move up to tier A.
+    # A licence does not promise sponsorship for this role, so the reason says "ask".
+    reg_page = (cfg.get("queue") or {}).get("uk_sponsor_register_page")
+    if reg_page:
+        names = uk_sponsors(reg_page)
+        uk = re.compile(r"united kingdom|\buk\b|england|scotland|wales|london|manchester|edinburgh|glasgow|"
+                        r"cambridge|oxford|bristol|belfast|leeds|birmingham|reading|newcastle", re.I)
+        moved = 0
+        for r in out:
+            if r["Tier"] == "B" and uk.search(r["Location"]) and _norm(r["Company"]) in names:
+                r["Tier"], r["Why"] = "A", "UK licensed visa sponsor (Home Office register): ask about sponsorship"
+                moved += 1
+        log.info("UK sponsor register: %d names, %d roles moved to tier A", len(names), moved)
 
     # One row per company and title: the same role posted in several cities is one application.
     merged: dict[tuple[str, str], dict] = {}
