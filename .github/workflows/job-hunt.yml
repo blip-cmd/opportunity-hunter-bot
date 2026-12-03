@@ -11,6 +11,10 @@ on:
         description: "Dry run (no email, nothing written to the private repo)"
         type: boolean
         default: false
+      queue_only:
+        description: "Only rebuild the wide ranked queue (no email, no LLM)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read   # this public repo is never written to
@@ -51,6 +55,7 @@ jobs:
           cp runner/scholarhunt/*.py private/search/scholarhunt/   # keeps the private state/ folder
 
       - name: Run hunt (output stays private)
+        if: ${{ inputs.queue_only != true }}
         working-directory: private/search
         env:
           GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
