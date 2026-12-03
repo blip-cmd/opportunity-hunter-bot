@@ -311,6 +311,8 @@ def load_settings(cfg: dict) -> dict:
         "workers": int(qc.get("workers", 12)),
         "tracker_tiers": set(qc.get("tracker_tiers") or ["A"]),
         "max_discovered": int(qc.get("max_discovered_boards", 400)),
+        "drop_companies": rx(qc.get("drop_companies")),
+        "max_per_company": int(qc.get("tracker_max_per_company", 4)),
     }
 
 
@@ -504,6 +506,11 @@ def main() -> None:
             continue
         merged[k] = r
     out = sorted(merged.values(), key=lambda r: rank_key(q, r))
+    # Employers the candidate cannot work for (defence work needing clearance or citizenship).
+    blocked = [r for r in out if q["drop_companies"].search(r["Company"])]
+    out = [r for r in out if not q["drop_companies"].search(r["Company"])]
+    if blocked:
+        log.info("Dropped %d roles at blocked employers (queue.drop_companies)", len(blocked))
     counts = collections.Counter(r["Tier"] for r in out)
     log.info("Queue: %d boards live, %d dead, %d roles (A %d, B %d)",
              len(boards) - len(dead), len(dead), len(out), counts["A"], counts["B"])
@@ -528,10 +535,18 @@ def main() -> None:
     sys.path.insert(0, str(ROOT / "tools"))
     from add_application import add_row  # noqa: E402
 
-    added = 0
+    # Apply wide: at most `tracker_max_per_company` open rows per employer, best-ranked first.
+    open_rows = collections.Counter(r["Company"].strip().lower() for r in rows_t
+                                     if r.get("Status") in ("APPLY", "STRETCH", "APPLIED"))
+    added, capped = 0, 0
     for i, r in enumerate(out, 1):
         if r["In_Tracker"] or r["Tier"] not in q["tracker_tiers"]:
             continue
+        co = r["Company"].strip().lower()
+        if open_rows[co] >= q["max_per_company"]:
+            capped += 1
+            continue
+        open_rows[co] += 1
         t = r["Role"].lower()
         cv = ("ai / ml" if re.search(r"\bai\b|machine|\bml\b|deep learning|agent|llm", t)
               else "robotics" if re.search(r"robot|embedded|firmware|autonom", t)
@@ -549,7 +564,8 @@ def main() -> None:
             date_str=today,
         )
         added += 1
-    log.info("Done. Queue written: %d roles, %d new tracker rows", len(out), added)
+    log.info("Done. Queue written: %d roles, %d new tracker rows (%d held back by the per-company cap)",
+             len(out), added, capped)
 
 
 if __name__ == "__main__":
