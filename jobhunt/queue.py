@@ -9,8 +9,10 @@ The email digest (jobhunt.run) keeps its top 3. This module is the wide net next
   4. Ranks: welcoming first (any country), then visa-friendly markets and preferred
      countries with no stated policy. Within a tier: preferred direction, then new grad
      titles, then preferred country.
-  5. Writes QUEUE.csv (full ranked list, rewritten each run) and adds new roles to
-     APPLICATIONS_TRACKER.csv (tier A as APPLY, tier B as STRETCH).
+  5. Writes QUEUE.csv (full ranked list, rewritten each run) and adds new tier A roles to
+     APPLICATIONS_TRACKER.csv as APPLY. Tier B stays in QUEUE.csv (`queue.tracker_tiers`).
+  New grad list rows are classified on their posting text where the ATS is readable; the boards
+  those lists point to are fetched too and remembered in state/discovered_boards.json.
 
 Settings live in the private config under `queue:` (see search/config.yaml).
 
@@ -23,6 +25,7 @@ import argparse
 import collections
 import concurrent.futures as cf
 import csv
+import json
 import logging
 import re
 from datetime import date
@@ -131,6 +134,79 @@ def _norm(name: str) -> str:
     return re.sub(r"\s+", " ", _SUFFIX.sub(" ", (name or "").lower())).strip()
 
 
+_US_SUFFIX = re.compile(r"\b(llc|l l c|inc|incorporated|corp|corporation|co|company|ltd|limited|lp|llp|plc|pc|"
+                        r"usa|us|u s|america|north america|holdings|group|services|technologies|technology|"
+                        r"com|the)\b|[^a-z0-9 ]", re.I)
+
+
+def _norm_us(name: str) -> str:
+    return re.sub(r"\s+", " ", _US_SUFFIX.sub(" ", (name or "").lower().replace(".", " "))).strip()
+
+
+def us_sponsors(urls: list[str]) -> set[str]:
+    """Normalised employers with at least one initial H-1B approval (USCIS H-1B Employer Data Hub).
+
+    An initial approval is a new hire on H-1B, the route a new grad from abroad takes.
+    Tries each export URL in order and uses the first one that answers with the CSV.
+    """
+    for url in urls or []:
+        text = get(url, as_json=False, timeout=90) or ""
+        if not text.startswith('"Fiscal Year"'):
+            continue
+        names = set()
+        for row in csv.DictReader(text.splitlines()):
+            try:
+                if int(row.get("Initial Approval") or 0) < 1:
+                    continue
+            except ValueError:
+                continue
+            for part in re.split(r"\bd\s?b\s?a\b|\ba k a\b", row.get("Employer") or "", flags=re.I):
+                n = _norm_us(part)
+                if n:
+                    names.add(n)
+        log.info("US H-1B data: %s, %d employers with initial approvals", url.rsplit("/", 1)[-1], len(names))
+        return names
+    log.info("US H-1B data: no export readable")
+    return set()
+
+
+# --------------------------------------------------- posting text for community-list rows
+# The new grad lists label sponsorship but carry no posting text. Where a listed role sits on an
+# ATS this module can read, its board is fetched once and the posting text classified like any other.
+_ATS_URL = [
+    ("greenhouse", re.compile(r"(?:job-boards|boards)\.greenhouse\.io/(?:embed/job_app\?for=)?([\w-]+)", re.I)),
+    ("lever", re.compile(r"jobs\.lever\.co/([\w.-]+)/", re.I)),
+    ("ashby", re.compile(r"jobs\.ashbyhq\.com/([\w.%-]+)/", re.I)),
+    ("workable", re.compile(r"apply\.workable\.com/([\w-]+)/j/", re.I)),
+    ("smartrecruiters", re.compile(r"(?:jobs|careers)\.smartrecruiters\.com/([\w-]+)/", re.I)),
+]
+
+
+def ats_board(url: str):
+    """(ats, slug) for a posting URL on a readable ATS, else None."""
+    for ats, pat in _ATS_URL:
+        m = pat.search(url or "")
+        if m and m.group(1).lower() not in ("jobs", "j", "embed"):
+            return ats, m.group(1)
+    return None
+
+
+def job_id(url: str) -> str:
+    """Stable posting id from an ATS URL (Greenhouse number, Lever/Ashby UUID, Workable shortcode)."""
+    u = url or ""
+    m = re.search(r"gh_jid=(\d+)", u) or re.search(r"/jobs/(\d{5,})", u)
+    if m:
+        return m.group(1)
+    m = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", u, re.I)
+    if m:
+        return m.group(0).lower()
+    m = re.search(r"/j/([0-9A-Z]{6,12})", u)
+    if m:
+        return m.group(1)
+    m = re.search(r"smartrecruiters\.com/[\w-]+/(\d{6,})", u)
+    return m.group(1) if m else ""
+
+
 def uk_sponsors(page: str) -> set[str]:
     """Normalised organisation names from the latest Home Office Worker register CSV."""
     html = get(page, as_json=False) or ""
@@ -205,6 +281,8 @@ def load_settings(cfg: dict) -> dict:
         "newgrad": rx(qc.get("newgrad_titles")),
         "extra_boards": qc.get("extra_boards_file", "queue_boards.yaml"),
         "workers": int(qc.get("workers", 12)),
+        "tracker_tiers": set(qc.get("tracker_tiers") or ["A"]),
+        "max_discovered": int(qc.get("max_discovered_boards", 400)),
     }
 
 
@@ -233,15 +311,66 @@ def main() -> None:
     have = {(r.get("Job_URL") or "").strip().rstrip("/").lower() for r in rows_t}
     applied = {r["Company"].strip().lower() for r in rows_t if r.get("Status") == "APPLIED"}
 
+    # 1. Community-maintained new grad lists (config `queue.lists`). Read first: their ATS links
+    #    name boards to fetch, and their postings get text from those boards below.
+    listed = []          # (src, item, loc)
+    for src in (cfg.get("queue") or {}).get("lists") or []:
+        items = get(src["url"], timeout=60) or []
+        if not isinstance(items, list):
+            log.info("List %s: unreadable", src.get("name"))
+            continue
+        cats = {c.lower() for c in src.get("categories") or []}
+        max_age = float(src.get("max_age_days", 60)) * 86400
+        now = __import__("time").time()
+        for it in items:
+            if not (it.get("active") and it.get("is_visible", True)):
+                continue
+            if cats and str(it.get("category", "")).lower() not in cats:
+                continue
+            if now - float(it.get("date_posted") or 0) > max_age:
+                continue
+            title, url = it.get("title", ""), it.get("url", "")
+            if not url or q["title_drop"].search(title) or q["lang"].search(title) or not q["title_tech"].search(title):
+                continue
+            if str(it.get("sponsorship", "")) in src.get("drop_sponsorship", []):
+                continue
+            loc = "; ".join(it.get("locations") or [])
+            if q["dead_loc"].search(loc) and not q["region"].search(loc):
+                continue
+            listed.append((src, it, loc))
+
+    # 2. Boards: config, extra file, boards found before (state), boards the lists point to.
+    disc_path = HERE / "state" / "discovered_boards.json"
+    try:
+        saved = json.loads(disc_path.read_text(encoding="utf-8")) if disc_path.exists() else {}
+    except ValueError:
+        saved = {}
+    found = dict(saved)
+    for _, it, _ in listed:
+        b = ats_board(it.get("url", ""))
+        if b and b not in boards:
+            found.setdefault(f"{b[0]}:{b[1]}", it.get("company_name") or b[1])
+    for k, name in list(found.items())[: q["max_discovered"]]:
+        ats, slug = k.split(":", 1)
+        if ats in FETCH and ats != "smartrecruiters":     # SmartRecruiters is read per posting
+            boards.setdefault((ats, slug), name)
+    log.info("Boards: %d discovered from lists (%d new this run)", len(found), len(found) - len(saved))
+
+    need = {job_id(it.get("url", "")) for _, it, _ in listed} - {""}
+    texts: dict[str, str] = {}
+
     with cf.ThreadPoolExecutor(q["workers"]) as ex:
         results = list(ex.map(lambda kv: (kv, FETCH[kv[0][0]](kv[0][1])), boards.items()))
 
-    dead, out, seen = [], [], set()
+    dead, out, seen, seen_ids = [], [], set(), set()
     for ((ats, slug), name), res in results:
         if res is None:
             dead.append(f"{ats}:{slug}")
             continue
         for title, loc, url, text in res:
+            jid = job_id(url)
+            if jid in need and text:
+                texts[jid] = text
             if not (q["title_keep"].search(title) and q["title_tech"].search(title)) or q["title_drop"].search(title):
                 continue
             key = url.strip().rstrip("/").lower()
@@ -253,53 +382,54 @@ def main() -> None:
             c = classify(q, title, loc, text)
             if not c:
                 continue
+            if jid:
+                seen_ids.add(jid)
             out.append({"Tier": c[0], "Why": c[1], "Company": name, "Role": title.strip(),
                         "Location": loc.strip(), "URL": url, "In_Tracker": "yes" if key in have else "",
                         "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
 
-    # Community-maintained new grad lists (config `queue.lists`). They cover employers on Workday,
-    # iCIMS and other boards the fetchers above cannot read, and label sponsorship per posting.
-    for src in (cfg.get("queue") or {}).get("lists") or []:
-        items = get(src["url"], timeout=60) or []
-        if not isinstance(items, list):
-            log.info("List %s: unreadable", src.get("name"))
+    # 3. List rows. With posting text, the text decides like any board row (a refusal, citizenship,
+    #    clearance or ITAR requirement drops it; a sponsorship offer lifts it). Without, the label decides.
+    stats = collections.Counter()
+    for src, it, loc in listed:
+        title, url = it.get("title", ""), it.get("url", "")
+        key, jid = url.strip().rstrip("/").lower(), job_id(url)
+        if key in seen or (jid and jid in seen_ids):
             continue
-        cats = {c.lower() for c in src.get("categories") or []}
-        max_age = float(src.get("max_age_days", 60)) * 86400
-        now = __import__("time").time()
-        kept = 0
-        for it in items:
-            if not (it.get("active") and it.get("is_visible", True)):
+        text = texts.get(jid, "")
+        b = ats_board(url)
+        if not text and b and b[0] == "smartrecruiters" and jid:
+            text = _sr_text(f"https://jobs.smartrecruiters.com/{b[1]}/{jid}")
+        spons = str(it.get("sponsorship", ""))
+        if text:
+            stats["read"] += 1
+            c = classify(q, title, loc, text)
+            if not c:
+                stats["dropped by text"] += 1
                 continue
-            if cats and str(it.get("category", "")).lower() not in cats:
-                continue
-            if now - float(it.get("date_posted") or 0) > max_age:
-                continue
-            title, url = it.get("title", ""), it.get("url", "")
-            loc = "; ".join(it.get("locations") or [])
-            if q["title_drop"].search(title) or q["lang"].search(title) or not url:
-                continue
-            key = url.strip().rstrip("/").lower()
-            if key in seen:
-                continue
-            spons = str(it.get("sponsorship", ""))
-            if spons in src.get("drop_sponsorship", []):
-                continue
-            if q["dead_loc"].search(loc) and not q["region"].search(loc):
-                continue
-            if q["region"].search(loc):
-                tier, why = "A", "remote or office open to the candidate's region"
+            tier, why = c
+            if tier == "A":
+                stats["lifted by text"] += 1
             elif spons in src.get("welcome_sponsorship", []):
                 tier, why = "A", f"{src.get('name')} list: {spons.lower()}"
             else:
-                tier, why = "B", f"{src.get('name')} list: sponsorship not stated: ask"
-            seen.add(key)
-            kept += 1
-            name = it.get("company_name", "")
-            out.append({"Tier": tier, "Why": why, "Company": name, "Role": title.strip(),
-                        "Location": loc, "URL": url, "In_Tracker": "yes" if key in have else "",
-                        "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
-        log.info("List %s: %d active roles kept", src.get("name"), kept)
+                why = f"{src.get('name')} list, posting read: sponsorship not stated: ask"
+        elif q["region"].search(loc):
+            tier, why = "A", "remote or office open to the candidate's region"
+        elif spons in src.get("welcome_sponsorship", []):
+            tier, why = "A", f"{src.get('name')} list: {spons.lower()}"
+        else:
+            tier, why = "B", f"{src.get('name')} list: sponsorship not stated: ask"
+        seen.add(key)
+        if jid:
+            seen_ids.add(jid)
+        stats["kept"] += 1
+        name = it.get("company_name", "")
+        out.append({"Tier": tier, "Why": why, "Company": name, "Role": title.strip(),
+                    "Location": loc, "URL": url, "In_Tracker": "yes" if key in have else "",
+                    "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
+    log.info("Lists: %d roles passed filters, %d kept; posting text read for %d (%d dropped, %d lifted to A)",
+             len(listed), stats["kept"], stats["read"], stats["dropped by text"], stats["lifted by text"])
 
     # UK roles at employers on the Home Office register of licensed sponsors move up to tier A.
     # A licence does not promise sponsorship for this role, so the reason says "ask".
@@ -314,6 +444,21 @@ def main() -> None:
                 r["Tier"], r["Why"] = "A", "UK licensed visa sponsor (Home Office register): ask about sponsorship"
                 moved += 1
         log.info("UK sponsor register: %d names, %d roles moved to tier A", len(names), moved)
+
+    # US roles at employers that hired new people on H-1B move up to tier A, also as "ask".
+    h1b = us_sponsors((cfg.get("queue") or {}).get("us_h1b_exports") or [])
+    if h1b:
+        us = q["preferred"]
+        moved = 0
+        for r in out:
+            if r["Tier"] == "B" and us.search(r["Location"]) and _norm_us(r["Company"]) in h1b:
+                r["Tier"], r["Why"] = "A", "US employer with H-1B new-hire approvals (USCIS data): ask about sponsorship"
+                moved += 1
+        log.info("US H-1B data: %d roles moved to tier A", moved)
+
+    if not a.dry_run:
+        disc_path.parent.mkdir(exist_ok=True)
+        disc_path.write_text(json.dumps(dict(sorted(found.items())), indent=0), encoding="utf-8")
 
     # One row per company and title: the same role posted in several cities is one application.
     merged: dict[tuple[str, str], dict] = {}
@@ -353,7 +498,7 @@ def main() -> None:
 
     added = 0
     for i, r in enumerate(out, 1):
-        if r["In_Tracker"]:
+        if r["In_Tracker"] or r["Tier"] not in q["tracker_tiers"]:
             continue
         t = r["Role"].lower()
         cv = ("ai / ml" if re.search(r"\bai\b|machine|\bml\b|deep learning|agent|llm", t)
