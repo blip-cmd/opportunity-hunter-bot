@@ -34,7 +34,7 @@ from pathlib import Path
 
 import yaml
 
-from .http import get
+from .http import get, post
 from .models import clean_text
 
 log = logging.getLogger("jobhunt")
@@ -113,8 +113,65 @@ def _smartrecruiters(slug):
     return out
 
 
+def _recruitee(slug):
+    d = get(f"https://{slug}.recruitee.com/api/offers/")
+    if d is None:
+        return None
+    out = []
+    for o in d.get("offers", []):
+        if o.get("status", "published") != "published":
+            continue
+        loc = (o.get("location") or ", ".join(filter(None, [o.get("city"), o.get("country")])))
+        out.append((o.get("title", ""), loc + (" (Remote)" if o.get("remote") is True else ""),
+                    o.get("careers_url", ""), clean_text(f"{o.get('description', '')} {o.get('requirements', '')}", 8000)))
+    return out
+
+
+# Workday: big employers (many of them visa sponsors) post here. The public CXS endpoints behind each
+# career site answer JSON: a search (POST) and a posting detail (GET). Board slug: "tenant|wdN|site".
+_WD = re.compile(r"https://([\w-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)(/job/[^?#]+)?", re.I)
+WD_SEARCH = ["new grad", "graduate", "university", "early career", "entry level", "junior"]
+
+
+def _workday(slug):
+    try:
+        t, wd, site = slug.split("|")
+    except ValueError:
+        return None
+    base = f"https://{t}.{wd}.myworkdayjobs.com"
+    out, seen, answered = [], set(), False
+    for term in WD_SEARCH:
+        for off in range(0, 100, 20):
+            d = post(f"{base}/wday/cxs/{t}/{site}/jobs",
+                     {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": term})
+            if d is None:
+                break
+            answered = True
+            posts = d.get("jobPostings") or []
+            for j in posts:
+                p = j.get("externalPath", "")
+                if p and p not in seen:
+                    seen.add(p)
+                    out.append((j.get("title", ""), j.get("locationsText", ""), f"{base}/{site}{p}", ""))
+            if len(posts) < 20:
+                break
+    return out if answered else None
+
+
+def _workday_text(url: str) -> str:
+    m = _WD.match(url or "")
+    if not m or not m.group(4):
+        return ""
+    t, wd, site, path = m.groups()
+    d = get(f"https://{t}.{wd}.myworkdayjobs.com/wday/cxs/{t}/{site}{path}") or {}
+    info = d.get("jobPostingInfo") or {}
+    return clean_text(f"{info.get('location', '')} {info.get('jobDescription', '')}", 8000)
+
+
 FETCH = {"greenhouse": _greenhouse, "lever": _lever, "ashby": _ashby,
-         "workable": _workable, "smartrecruiters": _smartrecruiters}
+         "workable": _workable, "smartrecruiters": _smartrecruiters,
+         "recruitee": _recruitee, "workday": _workday}
+TEXT_PER_POSTING = {"smartrecruiters", "workday"}   # their boards list no text; read each kept posting
 
 
 def _sr_text(url: str) -> str:
@@ -180,11 +237,15 @@ _ATS_URL = [
     ("ashby", re.compile(r"jobs\.ashbyhq\.com/([\w.%-]+)/", re.I)),
     ("workable", re.compile(r"apply\.workable\.com/([\w-]+)/j/", re.I)),
     ("smartrecruiters", re.compile(r"(?:jobs|careers)\.smartrecruiters\.com/([\w-]+)/", re.I)),
+    ("recruitee", re.compile(r"([\w-]+)\.recruitee\.com/o/", re.I)),
 ]
 
 
 def ats_board(url: str):
     """(ats, slug) for a posting URL on a readable ATS, else None."""
+    m = _WD.match(url or "")
+    if m and m.group(4):
+        return "workday", f"{m.group(1)}|{m.group(2)}|{m.group(3)}"
     for ats, pat in _ATS_URL:
         m = pat.search(url or "")
         if m and m.group(1).lower() not in ("jobs", "j", "embed"):
@@ -195,6 +256,12 @@ def ats_board(url: str):
 def job_id(url: str) -> str:
     """Stable posting id from an ATS URL (Greenhouse number, Lever/Ashby UUID, Workable shortcode)."""
     u = url or ""
+    m = re.search(r"myworkdayjobs\.com/.*/job/[^?#]*_([A-Za-z0-9-]+)/?(?:[?#]|$)", u)
+    if m:
+        return "wd:" + m.group(1)
+    m = re.search(r"recruitee\.com/o/([\w-]+)", u)
+    if m:
+        return "rt:" + m.group(1)
     m = re.search(r"gh_jid=(\d+)", u) or re.search(r"/jobs/(\d{5,})", u)
     if m:
         return m.group(1)
@@ -215,7 +282,7 @@ def _md_cell(s: str) -> str:
 
 
 def markdown_list(text: str, now: float) -> list[dict]:
-    """Rows of a SpeedyApply-style README table (Company | Position | Location | Posting | Age),
+    """Rows of a SpeedyApply-style README table (Company | Position | Location | [Salary |] Posting | Age),
     shaped like Simplify listings so the same filters apply. Closed rows carry no link and are skipped."""
     items = []
     for line in (text or "").splitlines():
@@ -224,7 +291,7 @@ def markdown_list(text: str, now: float) -> list[dict]:
         cells = [c.strip() for c in line.strip().strip("|").split(" | ")]
         if len(cells) < 5:
             continue
-        link = re.search(r'href="([^"]+)"', cells[3])
+        link = next((m for m in (re.search(r'href="([^"]+)"', c) for c in cells[3:-1]) if m), None)
         if not link:
             continue
         age = re.match(r"(\d+)d", cells[-1].strip())
@@ -386,7 +453,7 @@ def main() -> None:
             found.setdefault(f"{b[0]}:{b[1]}", it.get("company_name") or b[1])
     for k, name in list(found.items())[: q["max_discovered"]]:
         ats, slug = k.split(":", 1)
-        if ats in FETCH and ats != "smartrecruiters":     # SmartRecruiters is read per posting
+        if ats in FETCH and ats != "smartrecruiters":     # SmartRecruiters list rows are read per posting
             boards.setdefault((ats, slug), name)
     log.info("Boards: %d discovered from lists (%d new this run)", len(found), len(found) - len(saved))
 
@@ -397,6 +464,7 @@ def main() -> None:
         results = list(ex.map(lambda kv: (kv, FETCH[kv[0][0]](kv[0][1])), boards.items()))
 
     dead, out, seen, seen_ids = [], [], set(), set()
+    kept = []            # board rows past the title filters: (ats, name, title, loc, url, text, key, jid)
     for ((ats, slug), name), res in results:
         if res is None:
             dead.append(f"{ats}:{slug}")
@@ -411,19 +479,46 @@ def main() -> None:
             if not key or key in seen:
                 continue
             seen.add(key)
-            if ats == "smartrecruiters" and not text:
-                text = _sr_text(url)
-            c = classify(q, title, loc, text)
-            if not c:
-                continue
-            if jid:
-                seen_ids.add(jid)
-            out.append({"Tier": c[0], "Why": c[1], "Company": name, "Role": title.strip(),
-                        "Location": loc.strip(), "URL": url, "In_Tracker": "yes" if key in have else "",
-                        "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
+            kept.append((ats, name, title, loc, url, text, key, jid))
+
+    # SmartRecruiters and Workday boards list no text: read each kept posting, a few at a time.
+    def _one(row):
+        ats, url = row[0], row[4]
+        return _sr_text(url) if ats == "smartrecruiters" else _workday_text(url) if ats == "workday" else ""
+    todo = [r for r in kept if not r[5] and r[0] in TEXT_PER_POSTING]
+    with cf.ThreadPoolExecutor(min(6, q["workers"])) as ex:
+        fetched = dict(zip((r[4] for r in todo), ex.map(_one, todo)))
+    log.info("Posting text read for %d board roles on SmartRecruiters/Workday", sum(1 for t in fetched.values() if t))
+
+    for ats, name, title, loc, url, text, key, jid in kept:
+        text = text or fetched.get(url, "")
+        c = classify(q, title, loc, text)
+        if not c:
+            continue
+        if jid:
+            seen_ids.add(jid)
+        out.append({"Tier": c[0], "Why": c[1], "Company": name, "Role": title.strip(),
+                    "Location": loc.strip(), "URL": url, "In_Tracker": "yes" if key in have else "",
+                    "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
 
     # 3. List rows. With posting text, the text decides like any board row (a refusal, citizenship,
     #    clearance or ITAR requirement drops it; a sponsorship offer lifts it). Without, the label decides.
+    #    Rows on SmartRecruiters or Workday without text yet are read one posting each, a few at a time.
+    def _list_text(row):
+        url = row[1].get("url", "")
+        b, jid = ats_board(url), job_id(url)
+        if not b or texts.get(jid):
+            return jid, ""
+        if b[0] == "smartrecruiters" and jid:
+            return jid, _sr_text(f"https://jobs.smartrecruiters.com/{b[1]}/{jid}")
+        if b[0] == "workday":
+            return jid, _workday_text(url)
+        return jid, ""
+    with cf.ThreadPoolExecutor(min(6, q["workers"])) as ex:
+        for jid, t in ex.map(_list_text, listed):
+            if jid and t:
+                texts[jid] = t
+
     stats = collections.Counter()
     for src, it, loc in listed:
         title, url = it.get("title", ""), it.get("url", "")
@@ -431,9 +526,6 @@ def main() -> None:
         if key in seen or (jid and jid in seen_ids):
             continue
         text = texts.get(jid, "")
-        b = ats_board(url)
-        if not text and b and b[0] == "smartrecruiters" and jid:
-            text = _sr_text(f"https://jobs.smartrecruiters.com/{b[1]}/{jid}")
         spons = str(it.get("sponsorship", ""))
         if text:
             stats["read"] += 1
