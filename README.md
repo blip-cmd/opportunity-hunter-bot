@@ -4,7 +4,7 @@ Scheduled job and scholarship hunters. This repo contains code only. Every
 profile, config, tracker and log lives in a separate private data repo that the
 workflows check out at run time with a repo-scoped deploy key.
 
-- `jobhunt/`: every 2 days. Job boards, ATS feeds and opportunity RSS, scored by a free LLM, emailed as a ranked digest.
+- `jobhunt/`: daily at 00:00 UTC. Job boards, ATS feeds and opportunity RSS, scored by a free LLM, emailed as a ranked top 3. `jobhunt/queue.py` then builds a wide queue of every welcoming entry-level role on the career boards, ranked by realistic odds, with no LLM calls.
 - `scholarhunt/`: weekly. Scholarship RSS, public Telegram channels (read through their web preview, no login), watched lab pages, programme deadline alerts and, optionally, a Notion workspace (read rows, check official pages, write back).
 
 ## How it works
