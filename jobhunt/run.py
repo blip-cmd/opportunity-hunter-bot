@@ -240,14 +240,20 @@ def main() -> None:
                 store.mark(j.key, llm=j.llm, **({"rejected": "not eligible from home country"} if verify.excluded(j) else {}))
         excluded = [j for j in top if verify.excluded(j)]
         ranked = [j for j in ranked if not verify.excluded(j)]
-    def choose(pool: list[Job], most: int, least: int) -> list[Job]:
-        out = [j for j in pool if j.llm["score"] >= run["pick_min_score"]][:most]
+    ng_rx = re.compile("|".join(f"(?:{p})" for p in (cfg.get("queue") or {}).get("newgrad_titles") or []) or r"(?!x)x", re.I)
+
+    def choose(pool: list[Job], most: int, least: int, newgrad_slots: int = 0) -> list[Job]:
+        able = [j for j in pool if j.llm["score"] >= run["pick_min_score"]]
+        # New grad season: hold seats for new grad / graduate titles, in rank order, when enough qualify.
+        held = [j for j in able if ng_rx.search(j.title)][: min(newgrad_slots, most)]
+        rest = [j for j in able if j not in held][: most - len(held)]
+        out = sorted(held + rest, key=able.index)
         if len(out) < least:  # never send fewer than this if anything decent exists
             extra = [j for j in pool if j not in out and j.llm["score"] >= run["pick_floor_score"]]
             out += extra[: least - len(out)]
         return out
 
-    job_picks = choose([j for j in ranked if not gig(j)], run["picks_max"], run["picks_min"])
+    job_picks = choose([j for j in ranked if not gig(j)], run["picks_max"], run["picks_min"], run.get("newgrad_slots", 0))
     gig_picks = choose([j for j in ranked if gig(j)], run.get("gig_picks_max", 3), run.get("gig_picks_min", 0))
     picks = job_picks + gig_picks
     runners = [j for j in ranked if j not in picks and j.llm["score"] >= run["tracker_min_score"]][: run["runners_up_max"]]
