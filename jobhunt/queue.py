@@ -231,6 +231,50 @@ def main() -> None:
                         "Location": loc.strip(), "URL": url, "In_Tracker": "yes" if key in have else "",
                         "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
 
+    # Community-maintained new grad lists (config `queue.lists`). They cover employers on Workday,
+    # iCIMS and other boards the fetchers above cannot read, and label sponsorship per posting.
+    for src in (cfg.get("queue") or {}).get("lists") or []:
+        items = get(src["url"], timeout=60) or []
+        if not isinstance(items, list):
+            log.info("List %s: unreadable", src.get("name"))
+            continue
+        cats = {c.lower() for c in src.get("categories") or []}
+        max_age = float(src.get("max_age_days", 60)) * 86400
+        now = __import__("time").time()
+        kept = 0
+        for it in items:
+            if not (it.get("active") and it.get("is_visible", True)):
+                continue
+            if cats and str(it.get("category", "")).lower() not in cats:
+                continue
+            if now - float(it.get("date_posted") or 0) > max_age:
+                continue
+            title, url = it.get("title", ""), it.get("url", "")
+            loc = "; ".join(it.get("locations") or [])
+            if q["title_drop"].search(title) or q["lang"].search(title) or not url:
+                continue
+            key = url.strip().rstrip("/").lower()
+            if key in seen:
+                continue
+            spons = str(it.get("sponsorship", ""))
+            if spons in src.get("drop_sponsorship", []):
+                continue
+            if q["dead_loc"].search(loc) and not q["region"].search(loc):
+                continue
+            if q["region"].search(loc):
+                tier, why = "A", "remote or office open to the candidate's region"
+            elif spons in src.get("welcome_sponsorship", []):
+                tier, why = "A", f"{src.get('name')} list: {spons.lower()}"
+            else:
+                tier, why = "B", f"{src.get('name')} list: sponsorship not stated: ask"
+            seen.add(key)
+            kept += 1
+            name = it.get("company_name", "")
+            out.append({"Tier": tier, "Why": why, "Company": name, "Role": title.strip(),
+                        "Location": loc, "URL": url, "In_Tracker": "yes" if key in have else "",
+                        "Note": "already applied at this company: check reapply rules" if name.lower() in applied else ""})
+        log.info("List %s: %d active roles kept", src.get("name"), kept)
+
     # One row per company and title: the same role posted in several cities is one application.
     merged: dict[tuple[str, str], dict] = {}
     for r in sorted(out, key=lambda r: rank_key(q, r)):
