@@ -74,7 +74,7 @@ Evaluate this posting for the candidate. Return JSON with exactly these keys:
  "score": integer 0-10 (10 = near-certain strong fit he can realistically get; 7 = good shot; 5 = long shot; <=3 = not worth time),
  "status": "APPLY" (open now and realistic) | "STRETCH" (open now, long shot but worth it) | "WATCH" (programme not open yet / talent pool / future intake) | "SKIP",
  "gates": {{"location": "pass|flag|fail", "timeline": "pass|flag|fail", "level": "pass|flag|fail", "direction": "pass|flag|fail"}},
- "work_type": "contract" (freelance, part-time or per-task work, AI training gigs) | "remote" (remote job open to his country) | "sponsored" (visa sponsorship or relocation stated) | "onsite" (office or hybrid abroad, sponsorship not stated) | "home" (on-site in his own country) | "unclear",
+ "work_type": "contract" (freelance, part-time or per-task work, AI training gigs) | "remote" (remote job open to his country) | "sponsored" (visa sponsorship or relocation stated) | "onsite" (office or hybrid abroad, sponsorship not stated) | "home" (on-site in his own country) | "region" (on-site in another country of his home region, as the profile names it) | "unclear",
  "cv_profile": "data" | "software" | "ml" | "robotics",
  "org_size": "startup" (early stage or under about 50 people) | "small" (about 50 to 250) | "mid" | "large" (famous or over a few thousand people) | "unknown",
  "role_summary": "one short sentence on what the job actually is",

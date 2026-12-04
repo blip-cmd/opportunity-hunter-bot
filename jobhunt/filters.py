@@ -43,7 +43,11 @@ class Filters:
         self.block_company = _rx(b.get("companies", []))
         self.block_text = _rx(b.get("text", []))
         self.loc_archive = _rx(l.get("archive", []))
-        self.archive_exempt = _rx(l.get("archive_exempt", []))
+        pi = s.get("priority_industry") or {}
+        # Gold, minerals and oil employers: a score bonus, and their home-country roles are never archived.
+        self.industry_company = _rx(pi.get("companies", []) + l.get("archive_exempt", []))
+        self.industry_text = _rx(pi.get("text", []))
+        self.industry_bonus = float(pi.get("bonus", 0))
         g = cfg.get("gigs") or {}
         self.gig_include = _rx(g.get("title_include", []))
         self.gig_exclude = _rx(g.get("title_exclude", []))
@@ -97,10 +101,15 @@ class Filters:
         return job.source in self.small_sources or bool(
             self.small_rx.search(f"{job.company} {job.title} {(job.description or '')[:4000]}"))
 
+    def priority_industry(self, job: Job) -> bool:
+        """Gold, minerals or oil: a named employer, or the posting says it is in the industry."""
+        return bool(self.industry_company.search(job.company or "")
+                    or self.industry_text.search(f"{job.title} {(job.description or '')[:4000]}"))
+
     def archive_only(self, job: Job) -> bool:
         """On-site roles in the home country: recorded, never emailed (except wanted employers)."""
         loc = job.location or ""
-        if self.archive_exempt.search(job.company or ""):
+        if self.industry_company.search(job.company or ""):
             return False  # gold and oil employers: their Ghana roles are wanted
         return bool(self.loc_archive.search(loc)) and not job.remote and not self.loc_remote.search(loc)
 
@@ -128,6 +137,8 @@ class Filters:
         score += skill_pts
         if self.small_org(job):
             score += self.small_bonus  # less contested than famous names, so worth a look
+        if self.priority_industry(job):
+            score += self.industry_bonus  # gold, minerals, oil: well-paid employers he wants
         if job.kind == "contract":
             score += 2
         if self.loc_strong.search(loc):
