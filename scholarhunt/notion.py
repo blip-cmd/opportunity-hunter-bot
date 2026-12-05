@@ -337,9 +337,11 @@ def people_profiles(ncfg: dict, base: Path) -> dict[str, str]:
     """Consenting people only: their focus line plus their profile file, if one is set."""
     out = {}
     for p in ncfg.get("people") or []:
-        if p["name"] not in consenting(ncfg):
+        if p["name"] not in consenting(ncfg) or p.get("fit") is False:   # answered "no" to fit scoring
             continue
         text = f"Focus: {p.get('focus', '')}"
+        if p.get("answers"):
+            text += "\nTheir own answers:\n" + p["answers"]
         if p.get("profile"):
             try:
                 text += "\n" + (base / p["profile"]).read_text(encoding="utf-8")[:4000]

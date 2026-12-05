@@ -28,7 +28,7 @@ from jobhunt import emailer
 from jobhunt.http import get
 from jobhunt.llm import Scorer
 from jobhunt.models import Job, clean_text, parse_date
-from scholarhunt import notion, telegram
+from scholarhunt import answers, notion, telegram
 
 SEARCH = Path(__file__).resolve().parents[1]
 ROOT = SEARCH.parent
@@ -267,7 +267,7 @@ def main() -> None:
     profile = (SEARCH / "profile.md").read_text(encoding="utf-8")
     profile += "\n\nGRAD SCHOOL TARGETS\n" + yaml.safe_dump(
         {k: cfg[k] for k in ("candidate", "targets", "intakes", "countries", "english_proficiency")}, sort_keys=False)
-    ncfg = cfg.get("notion") or {}
+    ncfg = answers.apply(cfg.get("notion") or {})   # consent and preferences from the answers page
     finds_rows = notion.fetch_finds(ncfg) if ncfg.get("finds") else []
     profile += notion.feedback_note(finds_rows, ncfg)
     scorer = None if a.no_llm else Scorer(profile, run["max_llm_calls"])
