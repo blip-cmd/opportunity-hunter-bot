@@ -1,0 +1,28 @@
+name: Keepalive
+
+# GitHub disables scheduled workflows in a public repo after 60 days without a
+# commit here. All hunt output is committed to the private repo, so this repo can
+# go quiet. Re-enabling each workflow through the API resets that 60-day timer,
+# without adding commits. Workflows you turned off by hand stay off.
+# It runs no repo code and uses no secrets.
+on:
+  schedule:
+    - cron: "17 3 1 * *"   # 1st of every month, 03:17 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write   # only to call the "enable workflow" API
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Re-enable every workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for id in $(gh api "repos/$REPO/actions/workflows" --jq '.workflows[] | select((.path | startswith(".github/workflows/")) and .state != "disabled_manually") | .id'); do
+            gh api -X PUT "repos/$REPO/actions/workflows/$id/enable" && echo "enabled $id"
+          done
