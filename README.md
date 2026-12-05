@@ -6,6 +6,12 @@ workflows check out at run time with a repo-scoped deploy key.
 
 - `jobhunt/`: daily at 00:00 UTC. Job boards, ATS feeds and opportunity RSS, scored by a free LLM, emailed as a ranked top 3. `jobhunt/queue.py` then builds a wide queue of every welcoming entry-level role on the career boards, ranked by realistic odds, with no LLM calls.
 - `scholarhunt/`: weekly. Scholarship RSS, public Telegram channels (read through their web preview, no login), watched lab pages, programme deadline alerts and, optionally, a Notion workspace (read rows, check official pages, write back).
+- Scholar Promote Sync: every other day. Moves Bot Finds that a person marked **Promote** into the main Notion tables, so reviewed finds do not wait for the weekly run. Notion only, no LLM or email.
+- `researchhunt/`: weekly. Research programmes and watched pages, synced to a Notion Research Programmes database.
+
+## Shared Notion board flow
+
+Bot Finds is a staging table. The weekly run adds its best feed results there; a person reviews each one and sets feedback. Liked and rejected finds shape the next run's scoring. Finds marked Promote are copied into the main tables as Inbox, or marked Duplicate when they already exist. Promoted rows still need checking against the official page. Nothing is ever deleted.
 
 ## How it works
 
@@ -39,9 +45,12 @@ pip install --require-hashes --no-deps -r opportunity-hunter-bot/requirements.lo
 # copy jobhunt/ and scholarhunt/ into your data folder, then from that folder:
 python -m jobhunt.run --dry-run --no-llm
 python -m scholarhunt.run --dry-run --no-llm
+python -m scholarhunt.run --promote-only --dry-run
 ```
 
-`--dry-run` sends no email and writes no tracker or state. `--no-llm` skips the model calls.
+`--dry-run` sends no email and writes no tracker or state. `--no-llm` skips the model calls. `--promote-only` runs just the Bot Finds promotion step.
+
+Want to help? See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## What I would improve next
 
