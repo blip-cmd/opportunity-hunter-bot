@@ -215,15 +215,41 @@ def build_email(picks: list[Job], alerts: list[dict], stats: dict, notes: list[d
     return subject, body, "\n".join(md)
 
 
+def promote_only(ncfg: dict, today: date, dry: bool) -> None:
+    """Quick sync between weekly runs: reviewed finds marked Promote go to the main tables."""
+    if not (ncfg.get("write") and ncfg.get("finds")):
+        log.info("Done. promote-only skipped: Notion write or Bot Finds not configured")
+        return
+    finds = notion.fetch_finds(ncfg)
+    main_rows = notion.fetch_rows(ncfg)
+    promos = notion.plan_promotions(finds, main_rows, ncfg)
+    log.info("Promotions %s:\n%s", "planned, NOT sent (dry run)" if dry else "to send",
+             "\n".join(notion.describe_finds([], 0, promos)[1:]) or "  none")
+    if dry or not promos:
+        log.info("Done. promote-only | promotions planned %d | written 0", len(promos))
+        return
+    promoted = notion.apply_promotions(promos, ncfg, today)
+    title = {"object": "block", "type": "heading_2", "heading_2": {"rich_text": [notion._text(
+        f"{today.isoformat()} Scholar Hunt promotion sync (bot)")]}}
+    logged = notion.append_log(ncfg, [title] + notion.finds_blocks([], 0, promoted, dry=False))
+    log.info("Done. promote-only | promotions planned %d | handled %d | activity log %s",
+             len(promos), len(promoted), "added" if logged else "NOT added")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="no email, no tracker/state writes")
     ap.add_argument("--no-llm", action="store_true")
+    ap.add_argument("--promote-only", action="store_true",
+                    help="only move Bot Finds marked Promote into the main tables; no feeds, LLM, email or state")
     a = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(message)s")
     logging.getLogger("urllib3").setLevel(logging.WARNING)
 
     cfg = yaml.safe_load(CFG.read_text(encoding="utf-8"))
+    if a.promote_only:
+        promote_only(cfg.get("notion") or {}, date.today(), a.dry_run)
+        return
     state = load_state()
     today = date.today()
     run = cfg["run"]
