@@ -86,5 +86,5 @@ jobs:
           git add -A RESEARCH_PROGRAMMES_TRACKER.csv search/researchhunt/state/ search/logs/
           git diff --cached --quiet && echo "No changes" && exit 0
           git commit -m "chore(researchhunt): automated run $(date -u +%F)"
-          git pull --rebase --autostash origin master
-          git push origin master
+          git pull --rebase --autostash origin main
+          git push origin main
