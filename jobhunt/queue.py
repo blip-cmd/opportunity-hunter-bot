@@ -147,33 +147,37 @@ def _workday_text(url: str) -> tuple[int, str]:
     return code, clean_text(f"{info.get('location', '')} {info.get('jobDescription', '')}", 8000)
 
 
-def read_workday(q: dict, rows: list[tuple], cache: dict, budget_s: float, today: str,
+def read_workday(q: dict, rows: list[tuple], cache: dict, budget_s: float, today: str, rules: str,
                  sleep=time.sleep, clock=time.monotonic) -> collections.Counter:
     """Classify (posting id, title, location, url) rows on their text, best rows first, into `cache`.
 
-    One request at a time, inside a time budget. A refusal (429) waits longer each time and five in a
-    row end the pass; what is left is read on the next runs, because results are remembered.
+    One request at a time, inside a time budget. Workday refuses (429) per data centre (wd1, wd5, ...),
+    and refuses cloud servers far more than home connections: a refused posting goes to the back of the
+    line, and eight refusals in a row end that data centre for this run. The rest waits for the next runs.
     """
-    n, refused, end = collections.Counter(), 0, clock() + budget_s
-    for jid, title, loc, url in rows:
-        if jid in cache:
-            continue
-        if refused >= 5 or clock() >= end:
+    n, refused, end = collections.Counter(), collections.Counter(), clock() + budget_s
+    line = collections.deque(r for r in rows if (cache.get(r[0]) or {}).get("r") != rules)
+    while line:
+        jid, title, loc, url = row = line.popleft()
+        m = _WD.match(url)
+        dc = m.group(2).lower() if m else ""
+        if refused[dc] >= 8 or clock() >= end:
             n["left for later"] += 1
             continue
         code, text = _workday_text(url)
         if code == 429:
-            refused += 1
-            n["refused"] += 1
-            sleep(min(10 * refused, max(0, end - clock())))
+            refused[dc] += 1
+            n["refusals"] += 1
+            line.append(row)
+            sleep(0.5)
             continue
-        refused = 0
+        refused[dc] = 0
         if text.strip():
             c = classify(q, title, loc, text)
-            cache[jid] = {"d": today, "t": c[0], "w": c[1]} if c else {"d": today, "t": "drop"}
+            cache[jid] = {"d": today, "r": rules, "t": c[0], "w": c[1]} if c else {"d": today, "r": rules, "t": "drop"}
             n["read"] += 1
         elif code:
-            cache[jid] = {"d": today, "t": "?"}     # closed or private: ask again after a week
+            cache[jid] = {"d": today, "r": rules, "t": "?"}     # closed or private: ask again after a week
             n["unreadable"] += 1
         else:
             n["no answer"] += 1
@@ -181,18 +185,15 @@ def read_workday(q: dict, rows: list[tuple], cache: dict, budget_s: float, today
 
 
 def load_workday_cache(path: Path, rules: str, today: date) -> dict:
-    """Remembered results, dropped when the config rules changed or they are too old to trust."""
+    """Remembered results that are still fresh. After a change to the config rules they are read again
+    when possible; until then an old "drop" is forgotten, so no role stays hidden by a rule that is gone."""
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if d.get("rules") != rules:
-        return {}
-    keep = {}
-    for k, v in (d.get("postings") or {}).items():
-        if (today - date.fromisoformat(v["d"])).days < (7 if v["t"] == "?" else 60):
-            keep[k] = v
-    return keep
+    return {k: v for k, v in (d.get("postings") or {}).items()
+            if (today - date.fromisoformat(v["d"])).days < (7 if v["t"] == "?" else 60)
+            and (v["t"] != "drop" or v.get("r") == rules)}
 
 
 FETCH = {"greenhouse": _greenhouse, "lever": _lever, "ashby": _ashby,
@@ -504,7 +505,8 @@ def main() -> None:
             wd_rows.setdefault(job_id(url), (job_id(url), it.get("title", ""), loc, url))
     known_before = sum(1 for k in wd_rows if k in wd_cache)
     side = cf.ThreadPoolExecutor(1)
-    wd_job = side.submit(read_workday, q, list(wd_rows.values()), wd_cache, q["workday_budget_s"], today_d.isoformat())
+    wd_job = side.submit(read_workday, q, list(wd_rows.values()), wd_cache, q["workday_budget_s"],
+                         today_d.isoformat(), rules)
 
     t0 = time.monotonic()
     need = {job_id(it.get("url", "")) for _, it, _ in listed} - {""}
@@ -631,7 +633,7 @@ def main() -> None:
     if not a.dry_run:
         disc_path.parent.mkdir(exist_ok=True)
         disc_path.write_text(json.dumps(dict(sorted(found.items())), indent=0), encoding="utf-8")
-        wd_path.write_text(json.dumps({"rules": rules, "postings": dict(sorted(wd_cache.items()))}, indent=0),
+        wd_path.write_text(json.dumps({"postings": dict(sorted(wd_cache.items()))}, indent=0),
                            encoding="utf-8")
 
     # One row per company and title: the same role posted in several cities is one application.
