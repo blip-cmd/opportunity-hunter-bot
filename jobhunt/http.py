@@ -25,6 +25,20 @@ def post(url: str, body: dict, timeout: int = 30):
         return None
 
 
+def get_once(url: str, timeout: int = 10):
+    """(status, parsed JSON or None), one attempt. Status 0 means no answer. For sites that limit requests,
+    where the caller decides how to back off."""
+    try:
+        r = _session.get(url, timeout=timeout)
+    except requests.RequestException as e:
+        log.debug("GET %s failed: %s", url, e)
+        return 0, None
+    try:
+        return r.status_code, r.json() if r.status_code < 400 else None
+    except ValueError:
+        return r.status_code, None
+
+
 def get(url: str, params: dict | None = None, timeout: int = 30, retries: int = 2, as_json: bool = True):
     """GET with small retry/backoff. Returns parsed JSON (or text) or None on failure."""
     for attempt in range(retries + 1):
