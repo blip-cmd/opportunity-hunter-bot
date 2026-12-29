@@ -26,7 +26,7 @@ concurrency:
 jobs:
   hunt:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 70   # the AI-scored hunt alone can take 36 minutes on a slow night
     steps:
       - name: Check out runner code (public)
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
@@ -80,6 +80,7 @@ jobs:
 
       - name: Build the wide ranked queue (output stays private)
         if: ${{ always() }}
+        timeout-minutes: 15   # a slow queue must not stop the hunt's results from being saved
         working-directory: private/search
         env:
           DRY: ${{ inputs.dry_run }}

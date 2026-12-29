@@ -25,16 +25,18 @@ import argparse
 import collections
 import concurrent.futures as cf
 import csv
+import hashlib
 import html as _html
 import json
 import logging
 import re
+import time
 from datetime import date
 from pathlib import Path
 
 import yaml
 
-from .http import get, post
+from .http import get, get_once
 from .models import clean_text
 
 log = logging.getLogger("jobhunt")
@@ -127,51 +129,75 @@ def _recruitee(slug):
     return out
 
 
-# Workday: big employers (many of them visa sponsors) post here. The public CXS endpoints behind each
-# career site answer JSON: a search (POST) and a posting detail (GET). Board slug: "tenant|wdN|site".
+# Workday: big employers (many of them visa sponsors) post here. Only single postings named by the new
+# grad lists are read, through the public JSON behind each career site. Workday limits requests per
+# address across all employers (429), so its boards are not searched: hundreds of boards a night were
+# mostly refused, and the lists already name the roles worth reading.
 _WD = re.compile(r"https://([\w-]+)\.(wd\d+)\.myworkdayjobs\.com/(?:[a-z]{2}-[A-Z]{2}/)?([^/?#]+)(/job/[^?#]+)?", re.I)
-WD_SEARCH = ["new grad", "graduate", "university", "early career", "entry level", "junior"]
 
 
-def _workday(slug):
-    try:
-        t, wd, site = slug.split("|")
-    except ValueError:
-        return None
-    base = f"https://{t}.{wd}.myworkdayjobs.com"
-    out, seen, answered = [], set(), False
-    for term in WD_SEARCH:
-        for off in range(0, 100, 20):
-            d = post(f"{base}/wday/cxs/{t}/{site}/jobs",
-                     {"appliedFacets": {}, "limit": 20, "offset": off, "searchText": term})
-            if d is None:
-                break
-            answered = True
-            posts = d.get("jobPostings") or []
-            for j in posts:
-                p = j.get("externalPath", "")
-                if p and p not in seen:
-                    seen.add(p)
-                    out.append((j.get("title", ""), j.get("locationsText", ""), f"{base}/{site}{p}", ""))
-            if len(posts) < 20:
-                break
-    return out if answered else None
-
-
-def _workday_text(url: str) -> str:
+def _workday_text(url: str) -> tuple[int, str]:
+    """(HTTP status, posting text). One attempt; status 0 means no answer."""
     m = _WD.match(url or "")
     if not m or not m.group(4):
-        return ""
+        return 404, ""
     t, wd, site, path = m.groups()
-    d = get(f"https://{t}.{wd}.myworkdayjobs.com/wday/cxs/{t}/{site}{path}") or {}
-    info = d.get("jobPostingInfo") or {}
-    return clean_text(f"{info.get('location', '')} {info.get('jobDescription', '')}", 8000)
+    code, d = get_once(f"https://{t}.{wd}.myworkdayjobs.com/wday/cxs/{t}/{site}{path}")
+    info = (d or {}).get("jobPostingInfo") or {}
+    return code, clean_text(f"{info.get('location', '')} {info.get('jobDescription', '')}", 8000)
+
+
+def read_workday(q: dict, rows: list[tuple], cache: dict, budget_s: float, today: str,
+                 sleep=time.sleep, clock=time.monotonic) -> collections.Counter:
+    """Classify (posting id, title, location, url) rows on their text, best rows first, into `cache`.
+
+    One request at a time, inside a time budget. A refusal (429) waits longer each time and five in a
+    row end the pass; what is left is read on the next runs, because results are remembered.
+    """
+    n, refused, end = collections.Counter(), 0, clock() + budget_s
+    for jid, title, loc, url in rows:
+        if jid in cache:
+            continue
+        if refused >= 5 or clock() >= end:
+            n["left for later"] += 1
+            continue
+        code, text = _workday_text(url)
+        if code == 429:
+            refused += 1
+            n["refused"] += 1
+            sleep(min(10 * refused, max(0, end - clock())))
+            continue
+        refused = 0
+        if text.strip():
+            c = classify(q, title, loc, text)
+            cache[jid] = {"d": today, "t": c[0], "w": c[1]} if c else {"d": today, "t": "drop"}
+            n["read"] += 1
+        elif code:
+            cache[jid] = {"d": today, "t": "?"}     # closed or private: ask again after a week
+            n["unreadable"] += 1
+        else:
+            n["no answer"] += 1
+    return n
+
+
+def load_workday_cache(path: Path, rules: str, today: date) -> dict:
+    """Remembered results, dropped when the config rules changed or they are too old to trust."""
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if d.get("rules") != rules:
+        return {}
+    keep = {}
+    for k, v in (d.get("postings") or {}).items():
+        if (today - date.fromisoformat(v["d"])).days < (7 if v["t"] == "?" else 60):
+            keep[k] = v
+    return keep
 
 
 FETCH = {"greenhouse": _greenhouse, "lever": _lever, "ashby": _ashby,
          "workable": _workable, "smartrecruiters": _smartrecruiters,
-         "recruitee": _recruitee, "workday": _workday}
-TEXT_PER_POSTING = {"smartrecruiters", "workday"}   # their boards list no text; read each kept posting
+         "recruitee": _recruitee}
 
 
 def _sr_text(url: str) -> str:
@@ -258,10 +284,10 @@ def job_id(url: str) -> str:
     u = url or ""
     m = re.search(r"myworkdayjobs\.com/.*/job/[^?#]*_([A-Za-z0-9-]+)/?(?:[?#]|$)", u)
     if m:
-        return "wd:" + m.group(1)
-    m = re.search(r"recruitee\.com/o/([\w-]+)", u)
+        return f"wd:{u.split('/')[2].split('.')[0].lower()}:{m.group(1)}"     # numbers repeat across employers
+    m = re.search(r"([\w-]+)\.recruitee\.com/o/([\w-]+)", u)
     if m:
-        return "rt:" + m.group(1)
+        return f"rt:{m.group(1).lower()}:{m.group(2)}"
     m = re.search(r"gh_jid=(\d+)", u) or re.search(r"/jobs/(\d{5,})", u)
     if m:
         return m.group(1)
@@ -377,6 +403,7 @@ def load_settings(cfg: dict) -> dict:
         "extra_boards": qc.get("extra_boards_file", "queue_boards.yaml"),
         "workers": int(qc.get("workers", 12)),
         "tracker_tiers": set(qc.get("tracker_tiers") or ["A"]),
+        "workday_budget_s": float(qc.get("workday_budget_s", 300)),
         "max_discovered": int(qc.get("max_discovered_boards", 400)),
         "drop_companies": rx(qc.get("drop_companies")),
         "max_per_company": int(qc.get("tracker_max_per_company", 4)),
@@ -446,22 +473,47 @@ def main() -> None:
         saved = json.loads(disc_path.read_text(encoding="utf-8")) if disc_path.exists() else {}
     except ValueError:
         saved = {}
-    found = dict(saved)
+    found, known = {}, {f"{a_}:{b_}".lower() for a_, b_ in boards}
+    names = list(saved.items())
     for _, it, _ in listed:
         b = ats_board(it.get("url", ""))
-        if b and b not in boards:
-            found.setdefault(f"{b[0]}:{b[1]}", it.get("company_name") or b[1])
+        if b:
+            names.append((f"{b[0]}:{b[1]}", it.get("company_name") or b[1]))
+    for k, name in names:
+        ats = k.split(":", 1)[0]
+        # SmartRecruiters and Workday list rows are read one posting at a time instead.
+        if ats in FETCH and ats != "smartrecruiters" and k.lower() not in known:
+            known.add(k.lower())
+            found[k] = name
     for k, name in list(found.items())[: q["max_discovered"]]:
         ats, slug = k.split(":", 1)
-        if ats in FETCH and ats != "smartrecruiters":     # SmartRecruiters list rows are read per posting
-            boards.setdefault((ats, slug), name)
-    log.info("Boards: %d discovered from lists (%d new this run)", len(found), len(found) - len(saved))
+        boards[(ats, slug)] = name
+    log.info("Boards: %d discovered from lists (%d new this run)", len(found), len(set(found) - set(saved)))
 
+    # Workday postings are read on the side while the boards load.
+    today_d = date.today()
+    wd_path = HERE / "state" / "workday_read.json"
+    rules = hashlib.sha256(json.dumps([cfg.get("queue"), cfg.get("locations"), cfg.get("scoring")],
+                                      sort_keys=True, default=str).encode()).hexdigest()[:12]
+    wd_cache = load_workday_cache(wd_path, rules, today_d)
+    wd_rows = {}
+    for _, it, loc in sorted(listed, key=lambda x: (0 if q["newgrad"].search(x[1].get("title", "")) else 1,
+                                                    -float(x[1].get("date_posted") or 0))):
+        url = it.get("url", "")
+        if (ats_board(url) or ("",))[0] == "workday" and job_id(url):
+            wd_rows.setdefault(job_id(url), (job_id(url), it.get("title", ""), loc, url))
+    known_before = sum(1 for k in wd_rows if k in wd_cache)
+    side = cf.ThreadPoolExecutor(1)
+    wd_job = side.submit(read_workday, q, list(wd_rows.values()), wd_cache, q["workday_budget_s"], today_d.isoformat())
+
+    t0 = time.monotonic()
     need = {job_id(it.get("url", "")) for _, it, _ in listed} - {""}
     texts: dict[str, str] = {}
 
     with cf.ThreadPoolExecutor(q["workers"]) as ex:
         results = list(ex.map(lambda kv: (kv, FETCH[kv[0][0]](kv[0][1])), boards.items()))
+
+    log.info("Boards fetched in %.0f s", time.monotonic() - t0)
 
     dead, out, seen, seen_ids = [], [], set(), set()
     kept = []            # board rows past the title filters: (ats, name, title, loc, url, text, key, jid)
@@ -481,14 +533,10 @@ def main() -> None:
             seen.add(key)
             kept.append((ats, name, title, loc, url, text, key, jid))
 
-    # SmartRecruiters and Workday boards list no text: read each kept posting, a few at a time.
-    def _one(row):
-        ats, url = row[0], row[4]
-        return _sr_text(url) if ats == "smartrecruiters" else _workday_text(url) if ats == "workday" else ""
-    todo = [r for r in kept if not r[5] and r[0] in TEXT_PER_POSTING]
+    # SmartRecruiters boards list no text: read each kept posting, a few at a time.
+    todo = [r[4] for r in kept if not r[5] and r[0] == "smartrecruiters"]
     with cf.ThreadPoolExecutor(min(6, q["workers"])) as ex:
-        fetched = dict(zip((r[4] for r in todo), ex.map(_one, todo)))
-    log.info("Posting text read for %d board roles on SmartRecruiters/Workday", sum(1 for t in fetched.values() if t))
+        fetched = dict(zip(todo, ex.map(_sr_text, todo)))
 
     for ats, name, title, loc, url, text, key, jid in kept:
         text = text or fetched.get(url, "")
@@ -503,21 +551,18 @@ def main() -> None:
 
     # 3. List rows. With posting text, the text decides like any board row (a refusal, citizenship,
     #    clearance or ITAR requirement drops it; a sponsorship offer lifts it). Without, the label decides.
-    #    Rows on SmartRecruiters or Workday without text yet are read one posting each, a few at a time.
-    def _list_text(row):
-        url = row[1].get("url", "")
-        b, jid = ats_board(url), job_id(url)
-        if not b or texts.get(jid):
-            return jid, ""
-        if b[0] == "smartrecruiters" and jid:
-            return jid, _sr_text(f"https://jobs.smartrecruiters.com/{b[1]}/{jid}")
-        if b[0] == "workday":
-            return jid, _workday_text(url)
-        return jid, ""
+    #    SmartRecruiters rows are read one posting each; Workday rows use the remembered results.
+    sr = {}
+    for _, it, _ in listed:
+        b, jid = ats_board(it.get("url", "")), job_id(it.get("url", ""))
+        if b and b[0] == "smartrecruiters" and jid and not texts.get(jid):
+            sr[jid] = f"https://jobs.smartrecruiters.com/{b[1]}/{jid}"
     with cf.ThreadPoolExecutor(min(6, q["workers"])) as ex:
-        for jid, t in ex.map(_list_text, listed):
-            if jid and t:
-                texts[jid] = t
+        texts.update({k: t for k, t in zip(sr, ex.map(_sr_text, sr.values())) if t})
+    n = wd_job.result()
+    side.shutdown()
+    log.info("Workday postings: %d listed, %d known from earlier runs, this run %s",
+             len(wd_rows), known_before, dict(n) or "nothing to read")
 
     stats = collections.Counter()
     for src, it, loc in listed:
@@ -527,9 +572,10 @@ def main() -> None:
             continue
         text = texts.get(jid, "")
         spons = str(it.get("sponsorship", ""))
-        if text:
+        past = wd_cache.get(jid) or {"t": "?"}
+        if text or past["t"] != "?":
             stats["read"] += 1
-            c = classify(q, title, loc, text)
+            c = classify(q, title, loc, text) if text else None if past["t"] == "drop" else (past["t"], past["w"])
             if not c:
                 stats["dropped by text"] += 1
                 continue
@@ -585,6 +631,8 @@ def main() -> None:
     if not a.dry_run:
         disc_path.parent.mkdir(exist_ok=True)
         disc_path.write_text(json.dumps(dict(sorted(found.items())), indent=0), encoding="utf-8")
+        wd_path.write_text(json.dumps({"rules": rules, "postings": dict(sorted(wd_cache.items()))}, indent=0),
+                           encoding="utf-8")
 
     # One row per company and title: the same role posted in several cities is one application.
     merged: dict[tuple[str, str], dict] = {}
