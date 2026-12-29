@@ -28,7 +28,7 @@ def run(monkeypatch, answers, rows, cache=None, budget=300, cost=1):
     monkeypatch.setattr(Q, "_workday_text", fake)
     monkeypatch.setattr(Q, "classify", lambda q, t, loc, x: None if "citizen" in x else ("A", "ok"))
     cache = {} if cache is None else cache
-    n = Q.read_workday({}, rows, cache, budget, "2026-12-29", sleep=clock.sleep, clock=clock)
+    n = Q.read_workday({}, rows, cache, budget, "2026-12-29", "r1", sleep=clock.sleep, clock=clock)
     return n, cache, calls, clock
 
 
@@ -43,14 +43,31 @@ def test_reads_and_remembers(monkeypatch):
 
 
 def test_known_postings_are_not_asked_again(monkeypatch):
-    known = {"wd:acme:R0": {"d": "2026-12-28", "t": "A", "w": ""}}
+    known = {"wd:acme:R0": {"d": "2026-12-28", "r": "r1", "t": "A", "w": ""}}
     _, _, calls, _ = run(monkeypatch, [(200, "x")], rows(3), known)
     assert len(calls) == 2
 
 
-def test_five_refusals_end_the_pass_and_store_nothing(monkeypatch):
-    n, cache, calls, _ = run(monkeypatch, [(429, "")], rows(20))
-    assert len(calls) == 5 and not cache and n["left for later"] == 15
+def test_eight_refusals_end_one_data_centre_only(monkeypatch):
+    calls = []
+    clock = Clock()
+
+    def fake(url):
+        calls.append(url)
+        clock.t += 1
+        return (429, "") if ".wd1." in url else (200, "x")
+    monkeypatch.setattr(Q, "_workday_text", fake)
+    monkeypatch.setattr(Q, "classify", lambda *a: ("B", "ask"))
+    wd1 = [(f"wd:one:R{i}", "Dev", "", URL.replace("wd5", "wd1")) for i in range(20)]
+    cache = {}
+    n = Q.read_workday({}, wd1 + rows(5), cache, 300, "2026-12-29", "r1", sleep=clock.sleep, clock=clock)
+    assert n["refusals"] == 8 and n["read"] == 5 and n["left for later"] == 20
+    assert all(k.startswith("wd:acme") for k in cache)
+
+
+def test_a_refused_posting_is_tried_again(monkeypatch):
+    n, cache, calls, _ = run(monkeypatch, [(429, ""), (200, "x")], rows(2))
+    assert len(calls) == 3 and len(cache) == 2 and n["read"] == 2
 
 
 def test_budget_is_respected(monkeypatch):
@@ -65,13 +82,19 @@ def test_no_answer_is_not_remembered(monkeypatch):
 
 def test_cache_expiry_and_rules(tmp_path):
     p = tmp_path / "c.json"
-    p.write_text(json.dumps({"rules": "r1", "postings": {
-        "new": {"d": "2026-12-20", "t": "A", "w": ""}, "old": {"d": "2026-10-01", "t": "A", "w": ""},
-        "retry": {"d": "2026-12-20", "t": "?"}, "wait": {"d": "2026-12-27", "t": "?"}}}))
+    p.write_text(json.dumps({"postings": {
+        "new": {"d": "2026-12-20", "r": "r1", "t": "A", "w": ""}, "old": {"d": "2026-10-01", "r": "r1", "t": "A", "w": ""},
+        "gone": {"d": "2026-12-20", "r": "r1", "t": "drop"},
+        "retry": {"d": "2026-12-20", "r": "r1", "t": "?"}, "wait": {"d": "2026-12-27", "r": "r1", "t": "?"}}}))
     today = date(2026, 12, 29)
-    assert set(Q.load_workday_cache(p, "r1", today)) == {"new", "wait"}
-    assert Q.load_workday_cache(p, "r2", today) == {}
+    assert set(Q.load_workday_cache(p, "r1", today)) == {"new", "gone", "wait"}
+    assert set(Q.load_workday_cache(p, "r2", today)) == {"new", "wait"}
     assert Q.load_workday_cache(tmp_path / "none.json", "r1", today) == {}
+
+
+def test_changed_rules_read_the_posting_again(monkeypatch):
+    _, cache, calls, _ = run(monkeypatch, [(200, "x")], rows(1), {"wd:acme:R0": {"d": "2026-12-20", "r": "r0", "t": "B", "w": ""}})
+    assert len(calls) == 1 and cache["wd:acme:R0"]["r"] == "r1"
 
 
 def test_ids_are_per_employer():
